@@ -1,7 +1,9 @@
 package parseur
 
 import (
+	"iter"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -18,12 +20,8 @@ func (p *Parser) Query(query string) *Query {
 }
 
 func (q *Query) Query(query string) *Query {
-	if q.tags == nil {
-		q.tags = q.parseQuery()
-	}
-
-	q.query = " " + query
-
+	// Keep the whole selector lazy so First can stop even in a chained query.
+	q.query += " " + query
 	return q
 }
 
@@ -44,13 +42,14 @@ func (q *Query) Last() *QueryTag {
 }
 
 func (q *Query) First() *QueryTag {
-	tags := q.Get()
-
-	if tags == nil || len(*tags) == 0 {
-		return &QueryTag{}
+	tags, steps := q.plan()
+	if tags != nil {
+		for tag := range steps.matches(*tags) {
+			return &QueryTag{tag, q.parser}
+		}
 	}
 
-	return (*tags)[0]
+	return &QueryTag{}
 }
 
 type QueryTag struct {
@@ -90,20 +89,6 @@ func (qt *QueryTag) OuterText() string {
 	return qt.parser.value(qt.Tag.Tag.Start, qt.Tag.Tag.End)
 }
 
-func (q *Query) toQueryTags() *[]*QueryTag {
-	if q.tags == nil {
-		return nil
-	}
-
-	tags := make([]*QueryTag, len(*q.tags))
-
-	for i, tag := range *q.tags {
-		tags[i] = &QueryTag{tag, q.parser}
-	}
-
-	return &tags
-}
-
 func (qt *QueryTag) Exists() bool {
 	return qt.Tag != nil && qt.Body.End != PARSING
 }
@@ -120,114 +105,116 @@ func (qt *QueryTag) Query(query string) *Query {
 }
 
 func (q *Query) Get() *[]*QueryTag {
-	q.execute()
-
-	return q.toQueryTags()
-}
-
-func (q *Query) execute() *Query {
-	if q.parser == nil {
-		return q
+	tags, steps := q.plan()
+	if tags == nil {
+		return nil
 	}
 
-	q.tags = q.parseQuery()
+	// Preserve Get's distinction between a missing child (nil) and an
+	// empty descendant selection (an empty slice) at each step.
+	for _, step := range steps {
+		filtered := slices.Collect(querySteps{step}.matches(*tags))
+		if len(filtered) == 0 && step.relation != ' ' {
+			return nil
+		}
+		tags = &filtered
+	}
 
-	return q
+	result := make([]*QueryTag, len(*tags))
+	for i, tag := range *tags {
+		result[i] = &QueryTag{tag, q.parser}
+	}
+	return &result
 }
 
-func (q *Query) parseQuery() *[]*Tag {
-	var tags = q.tags
-	var qualifiers *[]string
+type queryStep struct {
+	relation   byte // 0 for the indexed selector, space for descendants, > for children
+	qualifiers *[]string
+}
 
-	length := len(q.query)
+type querySteps []queryStep
 
-	for i := 0; i < length; i++ {
+// Start with the parser's index (or the roots of a subquery) and defer
+// traversal until the caller asks for matches.
+func (q *Query) plan() (*[]*Tag, querySteps) {
+	tags := q.tags
+	var steps querySteps
+	if q.parser == nil {
+		return tags, nil
+	}
 
-		switch q.query[i] {
-		case ' ':
-			for ; i < length && q.query[i] == ' '; i++ {
+	for i := 0; i < len(q.query); i++ {
+		switch relation := q.query[i]; relation {
+		case ' ', '>':
+			i++
+			for i < len(q.query) && q.query[i] == ' ' {
+				i++
 			}
-
-			qualifiers, i = q.parseQualifiers(i)
-
-			if len(*qualifiers) == 0 {
+			qualifiers, end := q.parseQualifiers(i)
+			i = end
+			if relation == ' ' && len(*qualifiers) == 0 {
 				continue
 			}
-
-			var filteredTags []*Tag
-
-			for _, tag := range *tags {
-				filterDeep(&tag.Children, qualifiers, &filteredTags)
-			}
-
-			tags = &filteredTags
-
-			if tags == nil {
-				return nil
-			}
-
-			continue
-
-		case '>':
-
-			if tags == nil {
-				return nil
-			}
-
-			for i += 1; i < length && q.query[i] == ' '; i++ {
-			}
-
-			qualifiers, i = q.parseQualifiers(i)
-
-			if qualifiers == nil {
-				continue
-			}
-
-			var filteredTags []*Tag
-
-			for _, t := range *tags {
-				filteredTags = append(filteredTags, t.Children...)
-			}
-
-			*tags = (*tags)[:0]
-
-			for _, s := range filteredTags {
-				if matchQualifiersDeep(qualifiers, s) {
-					*tags = append(*tags, s)
-				}
-			}
-
-			if len(*tags) == 0 {
-				return nil
-			}
-
+			steps = append(steps, queryStep{relation, qualifiers})
 		case '*':
 			tags = q.parser.GetTags("*")
+			steps = nil
 		default:
-			qualifiers, i = q.parseQualifiers(i)
-
-			if qualifiers == nil || len(*qualifiers) == 0 {
+			qualifiers, end := q.parseQualifiers(i)
+			i = end
+			if len(*qualifiers) == 0 {
 				log.Panicf("invalid query '%s'", q.query)
 			}
 
-			tags = q.extractQualifiers(qualifiers)
-
-			qualifiers = nil
-
+			tags = q.parser.GetTags((*qualifiers)[0])
+			steps = nil
+			if len(*qualifiers) > 1 {
+				*qualifiers = (*qualifiers)[1:]
+				steps = append(steps, queryStep{0, qualifiers})
+			}
 		}
 	}
-
-	return tags
+	return tags, steps
 }
 
-func filterDeep(tags *[]*Tag, qualifiers *[]string, container *[]*Tag) {
-	for _, t := range *tags {
-		if matchQualifiersDeep(qualifiers, t) {
-			*container = append(*container, t)
+func (steps querySteps) matches(tags []*Tag) iter.Seq[*Tag] {
+	return func(yield func(*Tag) bool) {
+		for _, tag := range tags {
+			if !steps.matchFrom(tag, yield) {
+				return
+			}
 		}
-
-		filterDeep(&t.Children, qualifiers, container)
 	}
+}
+
+func (steps querySteps) matchFrom(tag *Tag, yield func(*Tag) bool) bool {
+	if len(steps) == 0 {
+		return yield(tag)
+	}
+	// Additional qualifiers on the indexed selector include the root itself.
+	if steps[0].relation == 0 {
+		return steps.matchTree(tag, yield)
+	}
+	for _, child := range tag.Children {
+		if !steps.matchTree(child, yield) {
+			return false
+		}
+	}
+	return true
+}
+
+func (steps querySteps) matchTree(tag *Tag, yield func(*Tag) bool) bool {
+	if matchQualifiersDeep(steps[0].qualifiers, tag) && !steps[1:].matchFrom(tag, yield) {
+		return false
+	}
+	if steps[0].relation != '>' {
+		for _, child := range tag.Children {
+			if !steps.matchTree(child, yield) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func getQualifier(query *string, i int) int {
@@ -279,27 +266,6 @@ func (q *Query) parseQualifiers(i int) (*[]string, int) {
 
 	sort.Slice(qualifiers, cmpQualifier(&qualifiers))
 	return &qualifiers, i - 1
-}
-
-func (q *Query) extractQualifiers(qualifiers *[]string) *[]*Tag {
-	var tags *[]*Tag
-	tags = q.parser.GetTags((*qualifiers)[0])
-
-	if len(*qualifiers) == 1 {
-		return tags
-	}
-
-	var filteredTags []*Tag
-
-	*qualifiers = (*qualifiers)[1:]
-	filterDeep(tags, qualifiers, &filteredTags)
-	tags = &filteredTags
-
-	if len(*tags) == 0 {
-		return nil
-	}
-
-	return tags
 }
 
 func matchQualifiersDeep(qualifiers *[]string, t *Tag) bool {

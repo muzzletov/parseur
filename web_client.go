@@ -206,7 +206,14 @@ func (c *WebClient) FetchParseAsync(request *Request) (p *Parser, err error) {
 
 	var readErr error
 
-	for !p.isDone() {
+reading:
+	for {
+		select {
+		case <-p.ParseComplete:
+			break reading
+		default:
+		}
+
 		n, rerr := reader.Read(buf)
 
 		if n > 0 {
@@ -223,26 +230,18 @@ func (c *WebClient) FetchParseAsync(request *Request) (p *Parser, err error) {
 				readErr = rerr
 			}
 
+			// Deliver the final snapshot before signalling end of input.
+			select {
+			case p.DataChan <- snapshot():
+				close(p.DataChan)
+				<-p.ParseComplete
+			case <-p.ParseComplete:
+			}
 			break
 		}
 	}
 
 	(*request.CancelFunc)()
-
-	if p.isDone() {
-		<-p.ParseComplete
-	} else {
-		p.setComplete()
-		final := snapshot()
-
-		for finished := false; !finished; {
-			select {
-			case p.DataChan <- final:
-			case <-p.ParseComplete:
-				finished = true
-			}
-		}
-	}
 
 	if readErr != nil {
 		return nil, readErr

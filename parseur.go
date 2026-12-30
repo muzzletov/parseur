@@ -189,7 +189,14 @@ func (p *Parser) async(index int) bool {
 		return true
 	}
 
-	p.body = <-p.DataChan
+	body, ok := <-p.DataChan
+	if !ok {
+		*p.Complete = true
+		p.InBound = p.sync
+		return p.InBound(index)
+	}
+
+	p.body = body
 	p.length = len(*p.body)
 
 	if p.hook != nil {
